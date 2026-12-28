@@ -1,0 +1,9 @@
+bin/
+obj/
+.vs/
+forum_static/
+_cache/
+cookie*.txt
+*.cookie
+__pycache__/
+dist/

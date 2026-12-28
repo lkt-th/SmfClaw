@@ -1,0 +1,329 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text.Json;
+
+namespace SmfClaw.Ui;
+
+public sealed class MainForm : Form
+{
+    private sealed record Settings(string Out, bool Images, int Parallel, decimal Delay);
+    internal static readonly Icon AppIcon = new(typeof(MainForm).Assembly.GetManifestResourceStream("smfclaw.ico")!);
+    private static string SettingsPath => Path.Combine(SessionStore.Folder, "ui-settings.json");
+
+    private readonly Label _site = new() { Name = "site", AutoSize = true, Anchor = AnchorStyles.Left };
+    private readonly Label _session = new() { Name = "session", AutoSize = true, Anchor = AnchorStyles.Left };
+    private readonly Button _account = NewButton("account", "เข้าสู่ระบบ"); // logs in or out, whichever applies
+
+    private readonly RadioButton _byTopic = new() { Name = "byTopic", Text = "เลือกกระทู้", AutoSize = true, Checked = true };
+    private readonly RadioButton _byBoard = new() { Name = "byBoard", Text = "ทั้งบอร์ด", AutoSize = true };
+    private readonly TextBox _ids = new() { Name = "ids", Dock = DockStyle.Fill, Multiline = true, ScrollBars = ScrollBars.Vertical, Height = 70 };
+    private readonly CheckBox _images = new() { Name = "images", Text = "โหลดภาพในโพสต์", AutoSize = true };
+    private readonly CheckBox _attachments = new() { Name = "attachments", Text = "โหลดไฟล์แนบ", AutoSize = true };
+    private readonly CheckBox _refresh = new() { Name = "refresh", Text = "โหลดใหม่เพื่อเอาโพสต์ล่าสุด", AutoSize = true };
+    private readonly NumericUpDown _parallel = new() { Name = "parallel", Minimum = 1, Maximum = 16, Value = 8, Width = 60 };
+    private readonly NumericUpDown _delay = new() { Name = "delay", Maximum = 60, DecimalPlaces = 1, Increment = 0.1m, Value = 0.2m, Width = 60 };
+    private readonly NumericUpDown _maxTopics = new() { Name = "maxTopics", Maximum = 1_000_000, Width = 80, Enabled = false };
+    private readonly TextBox _out = new() { Name = "out", Dock = DockStyle.Fill };
+    private readonly Button _browse = NewButton("browse", "เลือก...");
+
+    private readonly Button _start = NewButton("start", "ดาวน์โหลด");
+    private readonly Button _stop = NewButton("stop", "หยุด");
+    private readonly Button _open = NewButton("open", "เปิดผลลัพธ์");
+    private readonly ProgressBar _bar = new() { Name = "bar", Dock = DockStyle.Fill, Maximum = 1000, Height = 22 };
+    private readonly Label _status = new() { Name = "status", Dock = DockStyle.Fill, AutoEllipsis = true, Text = "พร้อมใช้งาน" };
+    private readonly TextBox _log = new() { Name = "log", Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical };
+
+    private readonly ListView _topics = new()
+    {
+        Name = "topics", Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, MultiSelect = false, ShowItemToolTips = true,
+    };
+    private readonly TabControl _tabs = new() { Name = "tabs", Dock = DockStyle.Fill };
+    private readonly TabPage _topicsTab = new(), _logTab = new("รายละเอียด");
+
+    private CancellationTokenSource? _running;
+    private string _forum = "", _user = "";
+    private bool _expired;
+
+    public MainForm()
+    {
+        Text = "SmfClaw";
+        Icon = AppIcon;
+        Font = new Font("Segoe UI", 10);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        ClientSize = new Size(820, 680);
+        MinimumSize = new Size(720, 600);
+        StartPosition = FormStartPosition.CenterScreen;
+        BuildLayout();
+        LoadSettings();
+
+        _out.TextChanged += (_, _) => { UpdateButtons(); ShowTopics(); };
+        _topics.ItemActivate += (_, _) => Open(((SavedTopic)_topics.SelectedItems[0].Tag!).Path);
+        _topics.Resize += (_, _) => FitColumns();
+        _byBoard.CheckedChanged += (_, _) => UpdateButtons();
+        _account.Click += async (_, _) => await AccountAsync();
+        Shown += (_, _) => { if (!LoggedIn) ShowLogin(); };
+        _start.Click += async (_, _) => await DownloadAsync();
+        _stop.Click += (_, _) => { _running?.Cancel(); _status.Text = "กำลังหยุด..."; };
+        _browse.Click += (_, _) => Browse();
+        _open.Click += (_, _) => Open(IndexPath);
+        FormClosing += (_, _) => { _running?.Cancel(); SaveSettings(); };
+
+        Console.SetOut(new LogWriter(Append));
+        Console.SetError(new LogWriter(Append));
+        Progress.Listener = (fraction, text) => Post(() =>
+        {
+            if (_running is not { IsCancellationRequested: false }) return;
+            _bar.Value = (int)(fraction * _bar.Maximum);
+            _status.Text = $"{(int)(fraction * 100)}%  {text}";
+        });
+        UpdateButtons();
+        ShowTopics();
+    }
+
+    private string IndexPath => Path.Combine(_out.Text.Trim(), "index.html");
+
+    // ---------- commands ----------
+    private async Task AccountAsync()
+    {
+        if (!LoggedIn) ShowLogin();
+        else if (await RunAsync("logout", []) == 0) _status.Text = "ออกจากระบบแล้ว";
+        UpdateButtons();
+    }
+
+    private void ShowLogin(string message = "")
+    {
+        using var form = new LoginForm(_forum, _user, message);
+        var result = form.ShowDialog(this);
+        if (result is not (DialogResult.OK or DialogResult.Ignore)) return;
+        if (result == DialogResult.OK) (_user, _expired) = (form.User, false);
+        else if (form.Forum == _forum && _expired)
+        {
+            SessionStore.Delete(new Uri(_forum)); // or every guest download would stop at the dead session
+            _expired = false;
+        }
+        else if (form.Forum != _forum) (_user, _expired) = ("", false); // the name belongs to the other forum
+        _forum = form.Forum;
+        _status.Text = result == DialogResult.OK ? "เข้าสู่ระบบแล้ว" : "พร้อมใช้งาน";
+        UpdateButtons();
+    }
+
+    private async Task DownloadAsync()
+    {
+        if (_forum == "") ShowLogin();
+        if (_forum == "") return;
+        var ids = _ids.Text.Split([' ', ',', '\r', '\n', '\t'], StringSplitOptions.RemoveEmptyEntries);
+        if (ids.Length == 0 || _out.Text.Trim() == "")
+        {
+            _status.Text = ids.Length == 0 ? "กรุณาใส่เลขหรือลิงก์" : "กรุณาเลือกโฟลเดอร์ปลายทาง";
+            return;
+        }
+        List<string> arguments =
+        [
+            .. ids, "--out", _out.Text.Trim(),
+            "--parallel", _parallel.Value.ToString(CultureInfo.InvariantCulture),
+            "--delay", _delay.Value.ToString(CultureInfo.InvariantCulture),
+        ];
+        if (_images.Checked) arguments.Add("--include-images");
+        if (_attachments.Checked) arguments.Add("--attachments");
+        if (_byTopic.Checked && _refresh.Checked) arguments.Add("--refresh");
+        if (_byBoard.Checked) arguments.AddRange(["--max-topics", _maxTopics.Value.ToString(CultureInfo.InvariantCulture)]);
+        SaveSettings();
+        var code = await RunAsync(_byBoard.Checked ? "board" : "topic", arguments);
+        if (code == 0) SessionStore.SaveLast(_forum, _user == "" ? null : _user);
+        if (code != Commands.SessionExpired) return;
+        _expired = true;
+        UpdateButtons();
+        ShowLogin("session หมดอายุแล้ว กรุณาเข้าสู่ระบบใหม่ แล้วกดดาวน์โหลดอีกครั้ง");
+    }
+
+    private async Task<int> RunAsync(string command, IEnumerable<string> arguments)
+    {
+        if (_running is not null) return 1;
+        using var cts = new CancellationTokenSource();
+        _running = cts;
+        _bar.Value = 0;
+        _status.Text = "กำลังทำงาน...";
+        UpdateButtons();
+        var code = 1;
+        try
+        {
+            string[] line = [command, _forum, .. arguments];
+            code = await Task.Run(() => Commands.RunAsync(line, cts.Token));
+        }
+        catch (Exception e) { Append($"Error: {e.Message}{Environment.NewLine}"); }
+        finally { _running = null; }
+        if (IsDisposed) return code;
+        _bar.Value = code == 0 ? _bar.Maximum : 0;
+        _status.Text = code switch { 0 => "เสร็จแล้ว", 130 => "หยุดแล้ว กดดาวน์โหลดอีกครั้งเพื่อโหลดต่อ", _ => "ไม่สำเร็จ ดูรายละเอียดด้านล่าง" };
+        if (code is not (0 or 130)) _tabs.SelectedTab = _logTab;
+        UpdateButtons();
+        ShowTopics();
+        return code;
+    }
+
+    // ---------- state ----------
+    private bool LoggedIn => _forum != "" && !_expired && SessionStore.Load(new Uri(_forum)) is not null;
+
+    private void UpdateButtons()
+    {
+        var idle = _running is null;
+        var loggedIn = LoggedIn;
+        _account.Text = loggedIn ? "ออกจากระบบ" : "เข้าสู่ระบบ";
+        _site.Text = _forum == "" ? "ยังไม่ได้เลือกเว็บ" : _forum;
+        _session.Text = !loggedIn ? "○ ยังไม่ได้เข้าสู่ระบบ" : _user == "" ? "● เข้าสู่ระบบแล้ว" : $"● เข้าสู่ระบบแล้ว: {_user}";
+        _session.ForeColor = loggedIn ? Color.SeaGreen : SystemColors.GrayText;
+        foreach (Control c in new Control[] { _account, _byTopic, _byBoard, _ids, _images,
+                     _attachments, _parallel, _delay, _out, _browse, _start }) c.Enabled = idle;
+        _refresh.Enabled = idle && _byTopic.Checked;
+        _maxTopics.Enabled = idle && _byBoard.Checked;
+        _ids.PlaceholderText = _byBoard.Checked ? "เลขบอร์ด เช่น 5 7" : "เลขหรือลิงก์กระทู้ คั่นด้วยเว้นวรรคหรือขึ้นบรรทัดใหม่";
+        _stop.Enabled = !idle;
+        _open.Enabled = File.Exists(IndexPath);
+    }
+
+    private void ShowTopics()
+    {
+        List<SavedTopic> saved = [];
+        try { saved = Library.Topics(_out.Text.Trim()); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { } // folder still being typed
+        _topics.BeginUpdate();
+        _topics.Items.Clear();
+        _topics.Items.AddRange(saved.Select(t => new ListViewItem(
+            [t.Id.ToString(), t.Title, t.Pages.ToString(), t.Saved.ToString("g")]) { Tag = t, ToolTipText = t.Title }).ToArray());
+        _topics.EndUpdate();
+        _topicsTab.Text = $"กระทู้ที่โหลดแล้ว ({saved.Count})";
+        FitColumns();
+    }
+
+    /// <summary>The title takes whatever width the other columns leave.</summary>
+    private void FitColumns()
+    {
+        var others = _topics.Columns[0].Width + _topics.Columns[2].Width + _topics.Columns[3].Width;
+        _topics.Columns[1].Width = Math.Max(LogicalToDeviceUnits(120), _topics.ClientSize.Width - others);
+    }
+
+    private void Open(string path)
+    {
+        try { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); }
+        catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException) { _status.Text = $"เปิดไม่ได้: {e.Message}"; }
+    }
+
+    private void Browse()
+    {
+        using var dialog = new FolderBrowserDialog { InitialDirectory = _out.Text };
+        if (dialog.ShowDialog(this) == DialogResult.OK) _out.Text = dialog.SelectedPath;
+    }
+
+    private void LoadSettings()
+    {
+        _out.Text = @"C:\SmfClaw"; // not Documents: OneDrive may upload it
+        var (forum, user) = SessionStore.LoadLast();
+        (_forum, _user) = (forum ?? "", user ?? "");
+        try
+        {
+            if (!File.Exists(SettingsPath) || JsonSerializer.Deserialize<Settings>(File.ReadAllText(SettingsPath)) is not { } s) return;
+            if (!string.IsNullOrWhiteSpace(s.Out)) _out.Text = s.Out;
+            _images.Checked = s.Images;
+            _parallel.Value = Math.Clamp(s.Parallel, _parallel.Minimum, _parallel.Maximum);
+            _delay.Value = Math.Clamp(s.Delay, _delay.Minimum, _delay.Maximum);
+        }
+        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { } // defaults will do
+    }
+
+    private void SaveSettings()
+    {
+        try
+        {
+            Directory.CreateDirectory(SessionStore.Folder);
+            File.WriteAllText(SettingsPath, JsonSerializer.Serialize(
+                new Settings(_out.Text.Trim(), _images.Checked, (int)_parallel.Value, _delay.Value)));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { } // not worth stopping for
+    }
+
+    private void Append(string text) => Post(() => _log.AppendText(text));
+
+    private void Post(Action action)
+    {
+        if (!IsHandleCreated || IsDisposed) return;
+        try { BeginInvoke(action); }
+        catch (InvalidOperationException) { } // the window closed meanwhile
+    }
+
+    // ---------- layout ----------
+    private static Button NewButton(string name, string text) =>
+        new() { Name = name, Text = text, AutoSize = true, Padding = new Padding(8, 2, 8, 2) };
+
+    private static Label Caption(string text) => new() { Text = text, AutoSize = true, Anchor = AnchorStyles.Left };
+
+    private static FlowLayoutPanel Row(params Control[] controls)
+    {
+        var row = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, Margin = Padding.Empty };
+        foreach (var c in controls)
+        {
+            c.Anchor = AnchorStyles.Left;
+            row.Controls.Add(c);
+        }
+        return row;
+    }
+
+    private static TableLayoutPanel Grid(params (string Caption, Control Content)[] rows)
+    {
+        var grid = new TableLayoutPanel { ColumnCount = 2, AutoSize = true, Dock = DockStyle.Fill };
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 110));
+        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        foreach (var (caption, content) in rows)
+        {
+            grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            grid.Controls.Add(Caption(caption));
+            grid.Controls.Add(content);
+        }
+        return grid;
+    }
+
+    private static GroupBox Group(string text, Control content)
+    {
+        var box = new GroupBox { Text = text, AutoSize = true, Dock = DockStyle.Fill, Padding = new Padding(8) };
+        box.Controls.Add(content);
+        return box;
+    }
+
+    private void BuildLayout()
+    {
+        var folder = new TableLayoutPanel { ColumnCount = 2, AutoSize = true, Dock = DockStyle.Fill, Margin = Padding.Empty };
+        folder.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        folder.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        folder.Controls.Add(_out);
+        folder.Controls.Add(_browse);
+
+        foreach (var (text, width) in new[] { ("เลข", 80), ("ชื่อกระทู้", 300), ("หน้า", 60), ("โหลดเมื่อ", 150) })
+            _topics.Columns.Add(text, LogicalToDeviceUnits(width));
+        _topicsTab.Controls.Add(_topics);
+        _logTab.Controls.Add(_log);
+        _tabs.TabPages.AddRange([_topicsTab, _logTab]);
+
+        var root = new TableLayoutPanel { ColumnCount = 1, Dock = DockStyle.Fill, Padding = new Padding(10) };
+        Control[] parts =
+        [
+            Group("เว็บบอร์ด", Grid(
+                ("ที่อยู่เว็บ", _site),
+                ("บัญชี", Row(_session, _account)))),
+            Group("ดาวน์โหลด", Grid(
+                ("แบบ", Row(_byTopic, _byBoard, Caption("จำกัดจำนวนกระทู้ (0 = ทั้งหมด)"), _maxTopics)),
+                ("รายการ", _ids),
+                ("ตัวเลือก", Row(_images, _attachments, _refresh)),
+                ("ความเร็ว", Row(Caption("โหลดพร้อมกัน"), _parallel, Caption("เว้นช่วง (วินาที)"), _delay)),
+                ("เก็บไว้ที่", folder))),
+            Row(_start, _stop, _open),
+            _bar,
+            _status,
+            _tabs,
+        ];
+        foreach (var part in parts)
+        {
+            root.RowStyles.Add(part == _tabs ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
+            root.Controls.Add(part);
+        }
+        Controls.Add(root);
+    }
+}
