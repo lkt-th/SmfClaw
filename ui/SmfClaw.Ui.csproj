@@ -11,6 +11,7 @@
   </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="../smfclaw.ico" LogicalName="smfclaw.ico" />
+    <EmbeddedResource Include="../CHANGELOG.md" LogicalName="CHANGELOG.md" />
     <ProjectReference Include="../SmfClaw.csproj" />
   </ItemGroup>
 </Project>

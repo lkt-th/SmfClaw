@@ -13,12 +13,15 @@ public sealed class Options
           SmfClaw login  <forum-url> --user <name> [--pass <password>]
           SmfClaw board  <forum-url> <board-number>... [options]
           SmfClaw topic  <forum-url> <topic-number or link>... [options]
+          SmfClaw check  <forum-url> [<topic-number or link>...] [options]
           SmfClaw logout <forum-url>
 
         login   Logs in and saves the session for this forum automatically.
                 Without --pass, SMF_PASSWORD or a prompt is used.
         board   Exports boards (the 5 in board=5.0), using the saved session if any.
         topic   Exports only the given topics (the 12 in topic=12.0).
+        check   Tells which saved topics have new posts, without downloading them.
+                Without numbers, checks every topic in the output folder.
         logout  Deletes the saved session from this computer.
 
         Options for board and topic:
@@ -31,7 +34,9 @@ public sealed class Options
           --attachments          Also download non-image attachments
           --cookie-file <file>   Use this Cookie header instead of the saved session
 
-        Options for login, board and topic:
+        check accepts --out, --delay, --parallel and --cookie-file.
+
+        Options for login, board, topic and check:
           --user-agent <text>    Override the User-Agent header
 
         Re-running resumes: pages in <out>/_cache are not downloaded again
@@ -57,7 +62,7 @@ public sealed class Options
     public static Options Parse(string[] args)
     {
         var command = args[0];
-        if (command is not ("login" or "board" or "topic" or "logout"))
+        if (command is not ("login" or "board" or "topic" or "check" or "logout"))
             throw new ArgumentException($"Unknown command: {command}");
         var o = new Options { Command = command, BaseUrl = ForumUrl(args.Length > 1 ? args[1] : "") };
         for (var i = 2; i < args.Length; i++)
@@ -68,26 +73,26 @@ public sealed class Options
             {
                 case ("login", "--user"): o.User = Value(); break;
                 case ("login", "--pass"): o.Password = Value(); break;
-                case ("login" or "board" or "topic", "--user-agent"): o.UserAgent = Value(); break;
-                case ("board" or "topic", "--out"): o.Out = Value(); break;
-                case ("board" or "topic", "--cookie-file"): o.CookieFile = Value(); break;
+                case ("login" or "board" or "topic" or "check", "--user-agent"): o.UserAgent = Value(); break;
+                case ("board" or "topic" or "check", "--out"): o.Out = Value(); break;
+                case ("board" or "topic" or "check", "--cookie-file"): o.CookieFile = Value(); break;
                 case ("board" or "topic", "--attachments"): o.Attachments = true; break;
                 case ("board" or "topic", "--include-images"): o.Images = true; break;
                 case ("topic", "--refresh"): o.Refresh = true; break;
                 case ("board", "--max-topics"):
                     o.MaxTopics = Number(Value()) ?? throw new ArgumentException("--max-topics needs a whole number.");
                     break;
-                case ("board" or "topic", "--parallel"):
+                case ("board" or "topic" or "check", "--parallel"):
                     o.Parallel = Number(Value()) is { } p and >= 1 and <= 16 ? p
                         : throw new ArgumentException("--parallel needs a whole number from 1 to 16.");
                     break;
-                case ("board" or "topic", "--delay"):
+                case ("board" or "topic" or "check", "--delay"):
                     if (!double.TryParse(Value(), NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var s) || s > 3600)
                         throw new ArgumentException("--delay needs a number of seconds.");
                     o.Delay = TimeSpan.FromSeconds(s);
                     break;
                 case ("board", _) when Number(name) is { } board: o.Boards.Add(board); break;
-                case ("topic", _) when TopicId(name, o.BaseUrl) is { } topic: o.Topics.Add(topic); break;
+                case ("topic" or "check", _) when TopicId(name, o.BaseUrl) is { } topic: o.Topics.Add(topic); break;
                 default: throw new ArgumentException($"{command} does not accept: {name}");
             }
         }

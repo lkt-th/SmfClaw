@@ -24,7 +24,7 @@ public static class Commands
             {
                 "login" => await LoginAsync(options, ct),
                 "logout" => Logout(options),
-                _ => await ExportAsync(options, ct),
+                _ => await DownloadAsync(options, ct),
             };
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -58,15 +58,16 @@ public static class Commands
         return 0;
     }
 
-    private static async Task<int> ExportAsync(Options options, CancellationToken ct)
+    private static async Task<int> DownloadAsync(Options options, CancellationToken ct)
     {
         var cookie = options.CookieFile is null ? SessionStore.Load(options.BaseUrl) : File.ReadAllText(options.CookieFile);
         using var client = new ForumClient(options, cookie);
-        Console.WriteLine(cookie is null ? "No saved session: exporting as a guest."
+        Console.WriteLine(cookie is null ? "No saved session: continuing as a guest."
             : options.CookieFile is null ? "Using saved session." : "Using cookie file.");
         if (cookie is not null && !await client.IsLoggedInAsync(ct))
-            throw new SessionExpiredException("the session has expired or is not valid; run the login command again (or logout to export as a guest)");
-        return await new Exporter(options, client).RunAsync(ct);
+            throw new SessionExpiredException("the session has expired or is not valid; run the login command again (or logout to continue as a guest)");
+        return options.Command == "check" ? await new Checker(options, client).RunAsync(ct)
+            : await new Exporter(options, client).RunAsync(ct);
     }
 
     private static string ReadPassword(string user, CancellationToken ct)

@@ -12,13 +12,15 @@ public sealed class Shell(Func<string[], Task<int>> run)
           /login [forum-url]             Log in (asks for what it needs)
           /topic <number or link>...     Download only these topics
           /board <number>...             Download whole boards
+          /check [number or link]...     Look for new posts in these topics, or in all saved ones
           /logout                        Delete the saved session
           /help                          Show this list
           /exit                          Close the app (or Ctrl+C)
 
         Pictures in posts are not downloaded unless you add --include-images.
         /topic and /board also accept --out, --delay, --parallel, --attachments, --cookie-file and --user-agent;
-        /topic also accepts --refresh (get new posts), /board --max-topics. Ctrl+C stops a running download.
+        /topic also accepts --refresh (get new posts), /board --max-topics.
+        /check accepts --out, --delay, --parallel, --cookie-file and --user-agent. Ctrl+C stops a running download.
         """;
 
     private string? _forum, _user;
@@ -43,7 +45,7 @@ public sealed class Shell(Func<string[], Task<int>> run)
             {
                 case "exit" or "quit": return 0;
                 case "help" or "?": Console.WriteLine(Help); break;
-                case "login" or "logout" or "topic" or "board": await ForwardAsync(command, words); break;
+                case "login" or "logout" or "topic" or "board" or "check": await ForwardAsync(command, words); break;
                 default: Console.Error.WriteLine($"Unknown command: {command}. Type /help for the list."); break;
             }
         }

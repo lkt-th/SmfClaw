@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -9,6 +10,7 @@ namespace SmfClaw;
 public readonly record struct PageKey(string Kind, int Id, int Offset)
 {
     public string FileName => $"{Kind}_{Id}_{Offset}.html";
+    public Uri Url(Uri forum) => new($"{forum}?{Kind}={Id}.{Offset}");
 }
 
 public sealed class ForumPage
@@ -19,6 +21,9 @@ public sealed class ForumPage
     private static readonly Regex MessageId = new(@"^(?:msg_?|subject_)(\d{1,9})$", RegexOptions.Compiled);
 
     public List<int> MessageIds { get; }
+    /// <summary>Each post with the content that counts as its version; empty when the theme hides where that is.</summary>
+    public IEnumerable<(int Id, string Body)> Versions => MessageIds.Select(id => (id, _bodies.Value.GetValueOrDefault(id, "")));
+    private readonly Lazy<Dictionary<int, string>> _bodies;
     public List<int> TopicIds { get; }
     public string Title { get; }
     private readonly List<Tag> _tags;
@@ -28,11 +33,46 @@ public sealed class ForumPage
         _tags = Html.Tags(html).ToList();
         MessageIds = _tags.Select(t => MessageId.Match(t["id"] ?? "")).Where(m => m.Success)
             .Select(m => int.Parse(m.Groups[1].Value)).Distinct().ToList();
+        _bodies = new(() => Bodies(html));
         // The fallback covers themes without the standard #messageindex wrapper.
         var area = Html.Inside(_tags, t => t["id"] == "messageindex") ?? SubjectLinks().ToList();
         TopicIds = Links(area, "topic").Select(l => l.Id).Distinct().ToList();
         var title = _tags.FirstOrDefault(t => t is { Name: "title", IsEnd: false });
         Title = title is null ? "" : WebUtility.HtmlDecode(html[title.End..Html.CloseIndex(html, title)]).Trim();
+    }
+
+    /// <summary>Number of the post whose text this element holds.</summary>
+    public static int? BodyId(Tag tag) =>
+        !tag.IsEnd && tag["id"] is { } id && id.StartsWith("msg_") && int.TryParse(id.AsSpan(4), NumberStyles.None, CultureInfo.InvariantCulture, out var n) ? n : null;
+
+    /// <summary>Text, links and pictures of each post.</summary>
+    private Dictionary<int, string> Bodies(string html)
+    {
+        var bodies = new Dictionary<int, string>();
+        for (var i = 0; i < _tags.Count; i++)
+        {
+            // Some forums insert blocks that repeat the number of the post above; the first is the post.
+            if (BodyId(_tags[i]) is not { } id || bodies.ContainsKey(id)) continue;
+            var (name, depth, quote) = (_tags[i].Name, 1, 0);
+            var text = new StringBuilder();
+            for (var j = i + 1; j < _tags.Count; j++)
+            {
+                var tag = _tags[j];
+                if (quote == 0) text.Append(html, _tags[j - 1].End, tag.Start - _tags[j - 1].End).Append(' ');
+                if (tag.Name == name && !tag.SelfClosing) depth += tag.IsEnd ? -1 : 1;
+                if (depth == 0)
+                {
+                    bodies[id] = Regex.Replace(WebUtility.HtmlDecode(text.ToString()), @"\s+", " ").Trim();
+                    break;
+                }
+                // Quote headers show dates such as "today", which change by themselves.
+                if (quote > 0) { if (depth < quote) quote = 0; }
+                else if (!tag.IsEnd && tag.Name == name && tag.HasClass("quoteheader")) quote = depth;
+                else if (!tag.IsEnd && (tag["src"] ?? tag["href"]) is { } link && !link.Contains("action="))
+                    text.Append(Exporter.SessionId.Replace(link, "")).Append(' ');
+            }
+        }
+        return bodies;
     }
 
     private IEnumerable<Tag> SubjectLinks()
@@ -69,11 +109,11 @@ public sealed class Exporter
 {
     private static readonly Regex CssUrl = new(@"url\(\s*['""]?([^'"")]+)['""]?\s*\)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly Regex CssImport = new(@"@import\s+['""]([^'""]+)['""]", RegexOptions.Compiled | RegexOptions.IgnoreCase);
-    private static readonly Regex SessionId = new(@"PHPSESSID=[^;&#]*[;&]?", RegexOptions.Compiled);
+    internal static readonly Regex SessionId = new(@"PHPSESSID=[^;&#]*[;&]?", RegexOptions.Compiled);
     private static readonly Regex Action = new(@"[?;&]action=|/action,", RegexOptions.Compiled | RegexOptions.IgnoreCase);
     private static readonly HashSet<string> DropElement = ["script", "noscript", "textarea", "button"];
     private static readonly HashSet<string> DropTag = ["form", "input", "base"];
-    private static readonly HashSet<string> DropRel = ["search", "alternate", "canonical", "prev", "next", "contents", "help"];
+    private static readonly HashSet<string> DropRel = ["search", "alternate", "canonical", "prev", "next", "contents", "index", "help"];
     private static readonly Dictionary<string, string> Extensions = new()
     {
         ["image/jpeg"] = ".jpg", ["image/png"] = ".png", ["image/gif"] = ".gif", ["image/webp"] = ".webp",
@@ -91,6 +131,10 @@ public sealed class Exporter
     private readonly ConcurrentDictionary<string, Lazy<Task<string?>>> _assetNames = [];
     private readonly ConcurrentQueue<Task> _styles = [];
     private readonly ConcurrentQueue<string> _failed = [];
+    /// <summary>Earlier versions of pages, kept because they hold posts since edited or deleted.</summary>
+    private readonly List<(string File, PageKey Key, string Saved)> _old = [];
+    /// <summary>Earlier versions of posts, newest first.</summary>
+    private readonly Dictionary<int, List<(string File, string Saved)>> _versions = [];
     private Action _showBuild = () => { };
     private int _files, _filesDone;
 
@@ -143,14 +187,19 @@ public sealed class Exporter
             foreach (var ahead in topics.Skip(i).Take(2 * _options.Parallel))
                 _ = StartLoad(new PageKey("topic", ahead, 0), ct);
             var pages = 0;
+            var complete = false;
+            HashSet<(int, string)> live = [];
             await foreach (var (key, page) in WalkAsync("topic", topics[i], i, topics.Count, ct))
             {
                 pages++;
                 foreach (var id in page.MessageIds) _messagePage[id] = key;
+                live.UnionWith(page.Versions);
+                complete = page.NextOffset(key) is null;
             }
             Progress.Clear();
-            if (pages > 0)
-                Console.WriteLine($"[{i + 1}/{topics.Count}] topic {topics[i]}: {_pages[new PageKey("topic", topics[i], 0)]} ({pages} pages)");
+            if (pages == 0) continue;
+            Console.WriteLine($"[{i + 1}/{topics.Count}] topic {topics[i]}: {_pages[new PageKey("topic", topics[i], 0)]} ({pages} pages)");
+            await KeepVersionsAsync(topics[i], live, complete, ct);
         }
 
         Console.WriteLine($"Building {_pages.Count} static pages (downloading {(_options.Images ? "images and " : "")}theme files)");
@@ -162,19 +211,21 @@ public sealed class Exporter
             if (all > 0) Progress.Show((double)done / all, $"file {done}/{all}, {(bytes - start) / 1048576.0:0.0} MB", bytes);
         };
         var parallel = new ParallelOptions { MaxDegreeOfParallelism = _options.Parallel, CancellationToken = ct };
-        await Parallel.ForEachAsync(_pages.Keys, parallel, async (key, token) =>
+        var work = _pages.Keys.Select(k => (File: k.FileName, Key: k, Banner: Banner(k)))
+            .Concat(_old.Select(o => (o.File, o.Key, Banner: OldBanner(o.Key, o.Saved)))).ToList();
+        await Parallel.ForEachAsync(work, parallel, async (page, token) =>
         {
             // A first pass only starts the downloads: they run together and their number is known early.
-            await RewriteAsync(await File.ReadAllTextAsync(Path.Combine(_cache, key.FileName), token), key, (uri, image) =>
+            await RewriteAsync(await File.ReadAllTextAsync(Path.Combine(_cache, page.File), token), page.Key, page.File, "", (uri, image) =>
             {
                 _ = AssetAsync(uri, image, ct);
                 return Task.FromResult<string?>(null);
             });
         });
-        await Parallel.ForEachAsync(_pages.Keys, parallel, async (key, token) =>
+        await Parallel.ForEachAsync(work, parallel, async (page, token) =>
         {
-            var source = await File.ReadAllTextAsync(Path.Combine(_cache, key.FileName), token);
-            await WriteAsync(Path.Combine(_options.Out, key.FileName), await RewriteAsync(source, key, (uri, image) => AssetAsync(uri, image, ct)), token);
+            var source = await File.ReadAllTextAsync(Path.Combine(_cache, page.File), token);
+            await WriteAsync(Path.Combine(_options.Out, page.File), await RewriteAsync(source, page.Key, page.File, page.Banner, (uri, image) => AssetAsync(uri, image, ct)), token);
         });
         // Rewriting one stylesheet can add another to the queue.
         while (_styles.TryDequeue(out var style)) await style;
@@ -235,11 +286,104 @@ public sealed class Exporter
         var page = new ForumPage(html);
         if ((key.Kind == "board" ? page.TopicIds : page.MessageIds).Count == 0)
             throw new FetchException("no topics/posts found (login required, empty, or unusual theme)");
+        // Set aside before it is overwritten, so stopping at any point loses nothing. KeepVersionsAsync sorts it out.
+        if (key.Kind == "topic" && File.Exists(file)
+            && new ForumPage(await File.ReadAllTextAsync(file, ct)).Versions.Except(page.Versions).Any())
+            File.Copy(file, OldPath(key));
         await WriteAsync(file, html, ct);
         return page;
     }
 
-    private Uri PageUrl(PageKey k) => new($"{_options.BaseUrl}?{k.Kind}={k.Id}.{k.Offset}");
+    // ---------- post versions ----------
+    // Invariant, because a Thai calendar's years would not sort with the others.
+    private string OldPath(PageKey key) => Path.Combine(_cache,
+        string.Create(CultureInfo.InvariantCulture, $"old_topic_{key.Id}_{key.Offset}_{DateTime.Now:yyyyMMdd-HHmmss-fff}.html"));
+
+    /// <summary>
+    /// Keeps the earlier pages that hold a post, or a version of one, found nowhere else. The others
+    /// only differ because posts moved to another page, and are removed.
+    /// </summary>
+    private async Task KeepVersionsAsync(int topic, HashSet<(int Id, string Body)> seen, bool complete, CancellationToken ct)
+    {
+        foreach (var file in Directory.GetFiles(_cache, $"topic_{topic}_*.html"))
+        {
+            var key = new PageKey("topic", topic, int.Parse(Path.GetFileNameWithoutExtension(file).Split('_')[2]));
+            if (_pages.ContainsKey(key)) continue;
+            if (complete) // the topic got shorter
+            {
+                File.Move(file, OldPath(key));
+                File.Delete(Path.Combine(_options.Out, key.FileName));
+            }
+            else seen.UnionWith(new ForumPage(await File.ReadAllTextAsync(file, ct)).Versions);
+        }
+        var live = seen.Select(v => v.Id).ToHashSet();
+        var (versions, deleted) = (0, 0);
+        // Newest first, so a version that was saved twice is listed once.
+        foreach (var path in Directory.GetFiles(_cache, $"old_topic_{topic}_*.html").OrderByDescending(f => f.Split('_')[^1]))
+        {
+            var name = Path.GetFileName(path);
+            var kept = new ForumPage(await File.ReadAllTextAsync(path, ct)).Versions.Where(seen.Add).Select(v => v.Id).ToList();
+            if (kept.Count == 0)
+            {
+                File.Delete(path);
+                File.Delete(Path.Combine(_options.Out, name));
+                continue;
+            }
+            // Copying keeps the time of the original, which is when the page was downloaded.
+            var saved = File.GetLastWriteTime(path).ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
+            _old.Add((name, new PageKey("topic", topic, int.Parse(name.Split('_')[3])), saved));
+            foreach (var id in kept)
+            {
+                if (!_versions.TryGetValue(id, out var list))
+                {
+                    _versions[id] = list = [];
+                    if (!live.Contains(id)) deleted++;
+                }
+                list.Add((name, saved));
+                versions++;
+            }
+        }
+        if (versions > 0) Console.WriteLine($"  kept {versions} earlier post versions; {deleted} posts are deleted from the forum");
+    }
+
+    private const string NoteStyle = "border:1px solid #c90;background:#fff8dc;color:#000";
+
+    /// <summary>Lists the topic's deleted and edited posts, at the top of each of its pages.</summary>
+    private string Banner(PageKey key)
+    {
+        if (key.Kind != "topic") return "";
+        var files = _old.Where(o => o.Key.Id == key.Id).Select(o => o.File).ToHashSet();
+        var posts = _versions.Where(v => files.Contains(v.Value[0].File)).OrderBy(v => v.Key).ToList();
+        var parts = new[]
+        {
+            Links("โพสต์ที่ถูกลบจากเว็บแล้ว แต่ยังเก็บไว้", posts.Where(p => !_messagePage.ContainsKey(p.Key)).Select(p => (p.Key, p.Value[0].File))),
+            Links("โพสต์ที่มีเวอร์ชันเดิม", posts.Where(p => _messagePage.ContainsKey(p.Key)).Select(p => (p.Key, _messagePage[p.Key].FileName))),
+        }.Where(p => p != "").ToList();
+        return parts.Count == 0 ? "" : $"<div style=\"padding:8px;margin:8px;{NoteStyle}\">{string.Join("<br>", parts)}</div>";
+
+        static string Links(string caption, IEnumerable<(int Id, string File)> targets)
+        {
+            var links = targets.Select((t, i) => $"<a href=\"{t.File}#msg{t.Id}\">[{i + 1}]</a>").ToList();
+            return links.Count == 0 ? "" : $"{caption} {links.Count} โพสต์: {string.Join(" ", links)}";
+        }
+    }
+
+    private static string OldBanner(PageKey key, string saved) =>
+        $"<div style=\"padding:8px;margin:8px;{NoteStyle}\">หน้านี้เป็นสำเนาเดิมที่โหลดเมื่อ {saved} "
+        + $"<a href=\"{new PageKey(key.Kind, key.Id, 0).FileName}\">กลับไปที่กระทู้</a></div>";
+
+    /// <summary>Links to every version of a post, shown above its text. The one on this page is bold.</summary>
+    private string VersionNote(int id, string file)
+    {
+        if (!_versions.TryGetValue(id, out var list)) return "";
+        var all = list.Select(v => (v.File, Text: v.Saved)).ToList();
+        if (_messagePage.TryGetValue(id, out var now)) all.Insert(0, (now.FileName, "ปัจจุบัน"));
+        var links = all.Select(v => v.File == file ? $"<b>[{v.Text}]</b>" : $"<a href=\"{v.File}#msg{id}\">[{v.Text}]</a>");
+        return $"<div style=\"padding:4px;margin-bottom:8px;{NoteStyle}\">"
+            + (now == default ? "ถูกลบจากเว็บแล้ว " : "") + $"เวอร์ชันของโพสต์นี้: {string.Join(" ", links)}</div>";
+    }
+
+    private Uri PageUrl(PageKey k) => k.Url(_options.BaseUrl);
 
     /// <summary>Writes via a temporary file so that stopping never leaves half a page.</summary>
     private static async Task WriteAsync(string path, string text, CancellationToken ct)
@@ -331,12 +475,13 @@ public sealed class Exporter
     }
 
     // ---------- rewriting ----------
-    private async Task<string> RewriteAsync(string html, PageKey page, Func<Uri, bool, Task<string?>> asset)
+    private async Task<string> RewriteAsync(string html, PageKey page, string file, string banner, Func<Uri, bool, Task<string?>> asset)
     {
         var here = PageUrl(page);
         var sb = new StringBuilder(html.Length);
         var pos = 0;
         var charsetDone = false;
+        HashSet<int> noted = [];
 
         async Task<string> Local(string reference, bool postImage) =>
             !Uri.TryCreate(here, reference.Trim(), out var full) ? reference
@@ -382,11 +527,17 @@ public sealed class Exporter
                     break;
             }
             sb.Append(tag);
+            if (ForumPage.BodyId(tag) is { } post && noted.Add(post)) sb.Append(VersionNote(post, file));
 
             if (tag.Name == "head" && !charsetDone)
             {
                 sb.Append("<meta charset=\"utf-8\">");
                 charsetDone = true;
+            }
+            else if (tag.Name == "body")
+            {
+                sb.Append(banner);
+                banner = "";
             }
             else if (tag.Name == "style")
             {
@@ -398,6 +549,7 @@ public sealed class Exporter
         sb.Append(html, pos, html.Length - pos);
         // The scanner skips comments; conditional ones may still hold scripts.
         var result = Regex.Replace(sb.ToString(), "<!--.*?-->", "", RegexOptions.Singleline);
+        result = banner + result; // no body tag
         return charsetDone ? result : "<meta charset=\"utf-8\">" + result;
     }
 
@@ -429,7 +581,8 @@ public sealed class Exporter
         PageKey key;
         if (position.StartsWith("msg"))
         {
-            if (!_messagePage.TryGetValue(int.Parse(position[3..]), out key)) return null;
+            if (!_messagePage.TryGetValue(int.Parse(position[3..]), out key))
+                return _versions.TryGetValue(int.Parse(position[3..]), out var old) ? $"{old[0].File}#{position}" : null;
             if (fragment == "") fragment = "#" + position;
         }
         else if (position == "new")

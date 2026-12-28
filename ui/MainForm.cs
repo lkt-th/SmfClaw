@@ -36,9 +36,16 @@ public sealed class MainForm : Form
     private readonly ListView _topics = new()
     {
         Name = "topics", Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, MultiSelect = false, ShowItemToolTips = true,
+        CheckBoxes = true,
     };
+    private readonly CheckBox _checkAll = new() { Name = "checkAll", Text = "เลือกทั้งหมด", AutoSize = true };
+    private readonly Button _update = NewButton("update", ""), _check = NewButton("check", "");
+    /// <summary>Results of the last check. They stop applying once the topic is saved again.</summary>
+    private readonly Dictionary<int, (int? Count, DateTime Saved)> _newPosts = [];
+    private bool _filling, _doubleClick;
     private readonly TabControl _tabs = new() { Name = "tabs", Dock = DockStyle.Fill };
-    private readonly TabPage _topicsTab = new(), _logTab = new("รายละเอียด");
+    private readonly TabPage _downloadTab = new("ดาวน์โหลด") { UseVisualStyleBackColor = true }, _topicsTab = new(),
+        _changesTab = new("มีอะไรใหม่") { UseVisualStyleBackColor = true, Padding = new Padding(10) };
 
     private CancellationTokenSource? _running;
     private string _forum = "", _user = "";
@@ -59,6 +66,25 @@ public sealed class MainForm : Form
         _out.TextChanged += (_, _) => { UpdateButtons(); ShowTopics(); };
         _topics.ItemActivate += (_, _) => Open(((SavedTopic)_topics.SelectedItems[0].Tag!).Path);
         _topics.Resize += (_, _) => FitColumns();
+        // Double-clicking a row opens it; Windows would also flip its checkbox.
+        _topics.MouseDown += (_, e) => _doubleClick = e.Clicks > 1 && _topics.HitTest(e.Location).Location != ListViewHitTestLocations.StateImage;
+        _topics.MouseUp += (_, _) => _doubleClick = false;
+        _topics.ItemCheck += (_, e) => { if (_doubleClick) e.NewValue = e.CurrentValue; };
+        // Posted, because Windows also raises this while the list is being created and its rows are not ready.
+        _topics.ItemChecked += (_, _) => { if (!_filling) Post(ShowChecked); };
+        _checkAll.Click += (_, _) =>
+        {
+            _filling = true;
+            foreach (ListViewItem item in _topics.Items) item.Checked = _checkAll.Checked;
+            _filling = false;
+            ShowChecked();
+        };
+        _update.Click += async (_, _) =>
+        {
+            _tabs.SelectedTab = _downloadTab; // progress is shown there
+            await ExportAsync("topic", CheckedIds(), refresh: true);
+        };
+        _check.Click += async (_, _) => await CheckAsync();
         _byBoard.CheckedChanged += (_, _) => UpdateButtons();
         _account.Click += async (_, _) => await AccountAsync();
         Shown += (_, _) => { if (!LoggedIn) ShowLogin(); };
@@ -109,31 +135,70 @@ public sealed class MainForm : Form
 
     private async Task DownloadAsync()
     {
-        if (_forum == "") ShowLogin();
-        if (_forum == "") return;
         var ids = _ids.Text.Split([' ', ',', '\r', '\n', '\t'], StringSplitOptions.RemoveEmptyEntries);
-        if (ids.Length == 0 || _out.Text.Trim() == "")
+        if (ids.Length == 0) _status.Text = "กรุณาใส่เลขหรือลิงก์";
+        else if (_byBoard.Checked) await ExportAsync("board", ids, refresh: false);
+        else await ExportAsync("topic", ids, _refresh.Checked);
+    }
+
+    /// <summary>Checks the ticked topics, or all of them, then ticks those that have new posts.</summary>
+    private async Task CheckAsync()
+    {
+        var ids = CheckedIds();
+        if (ids.Length == 0) ids = _topics.Items.Cast<ListViewItem>().Select(i => i.Text).ToArray();
+        var saved = _topics.Items.Cast<ListViewItem>().Select(i => (SavedTopic)i.Tag!).ToDictionary(t => t.Id, t => t.Saved);
+        _tabs.SelectedTab = _downloadTab; // progress is shown there
+        Checker.Listener = (id, count) => Post(() => _newPosts[id] = (count, saved[id]));
+        var code = await ExportAsync("check", ids, refresh: false);
+        Checker.Listener = null;
+        if (code != 0 || IsDisposed) return;
+        var found = 0;
+        _filling = true;
+        foreach (ListViewItem item in _topics.Items)
         {
-            _status.Text = ids.Length == 0 ? "กรุณาใส่เลขหรือลิงก์" : "กรุณาเลือกโฟลเดอร์ปลายทาง";
-            return;
+            item.Checked = ids.Contains(item.Text) && NewPosts((SavedTopic)item.Tag!) is > 0;
+            if (item.Checked) found++;
         }
+        _filling = false;
+        ShowChecked();
+        _status.Text = found > 0 ? $"มีโพสต์ใหม่ {found} กระทู้" : "ไม่พบโพสต์ใหม่";
+        _tabs.SelectedTab = _topicsTab;
+    }
+
+    private int? NewPosts(SavedTopic topic) =>
+        _newPosts.TryGetValue(topic.Id, out var r) && r.Saved == topic.Saved ? r.Count : null;
+
+    private string NewPostsText(SavedTopic topic) =>
+        !_newPosts.TryGetValue(topic.Id, out var r) || r.Saved != topic.Saved ? ""
+        : r.Count switch { null => "ตรวจไม่ได้", 0 => "ไม่มี", var n => $"+{n}" };
+
+    private async Task<int> ExportAsync(string command, IReadOnlyList<string> ids, bool refresh)
+    {
+        if (_out.Text.Trim() == "")
+        {
+            _status.Text = "กรุณาเลือกโฟลเดอร์ปลายทาง";
+            return 1;
+        }
+        if (_forum == "") ShowLogin();
+        if (_forum == "") return 1;
         List<string> arguments =
         [
             .. ids, "--out", _out.Text.Trim(),
             "--parallel", _parallel.Value.ToString(CultureInfo.InvariantCulture),
             "--delay", _delay.Value.ToString(CultureInfo.InvariantCulture),
         ];
-        if (_images.Checked) arguments.Add("--include-images");
-        if (_attachments.Checked) arguments.Add("--attachments");
-        if (_byTopic.Checked && _refresh.Checked) arguments.Add("--refresh");
-        if (_byBoard.Checked) arguments.AddRange(["--max-topics", _maxTopics.Value.ToString(CultureInfo.InvariantCulture)]);
+        if (command != "check" && _images.Checked) arguments.Add("--include-images");
+        if (command != "check" && _attachments.Checked) arguments.Add("--attachments");
+        if (refresh) arguments.Add("--refresh");
+        if (command == "board") arguments.AddRange(["--max-topics", _maxTopics.Value.ToString(CultureInfo.InvariantCulture)]);
         SaveSettings();
-        var code = await RunAsync(_byBoard.Checked ? "board" : "topic", arguments);
+        var code = await RunAsync(command, arguments);
         if (code == 0) SessionStore.SaveLast(_forum, _user == "" ? null : _user);
-        if (code != Commands.SessionExpired) return;
+        if (code != Commands.SessionExpired) return code;
         _expired = true;
         UpdateButtons();
-        ShowLogin("session หมดอายุแล้ว กรุณาเข้าสู่ระบบใหม่ แล้วกดดาวน์โหลดอีกครั้ง");
+        ShowLogin("session หมดอายุแล้ว กรุณาเข้าสู่ระบบใหม่ แล้วสั่งอีกครั้ง");
+        return code;
     }
 
     private async Task<int> RunAsync(string command, IEnumerable<string> arguments)
@@ -154,10 +219,10 @@ public sealed class MainForm : Form
         finally { _running = null; }
         if (IsDisposed) return code;
         _bar.Value = code == 0 ? _bar.Maximum : 0;
-        _status.Text = code switch { 0 => "เสร็จแล้ว", 130 => "หยุดแล้ว กดดาวน์โหลดอีกครั้งเพื่อโหลดต่อ", _ => "ไม่สำเร็จ ดูรายละเอียดด้านล่าง" };
-        if (code is not (0 or 130)) _tabs.SelectedTab = _logTab;
+        _status.Text = code switch { 0 => "เสร็จแล้ว", 130 => "หยุดแล้ว สั่งอีกครั้งเพื่อทำต่อ", _ => "ไม่สำเร็จ ดูรายละเอียดด้านล่าง" };
+        if (code is not (0 or 130)) _tabs.SelectedTab = _downloadTab; // the log is there
+        ShowTopics(keepChecked: code != 0);
         UpdateButtons();
-        ShowTopics();
         return code;
     }
 
@@ -178,19 +243,38 @@ public sealed class MainForm : Form
         _maxTopics.Enabled = idle && _byBoard.Checked;
         _ids.PlaceholderText = _byBoard.Checked ? "เลขบอร์ด เช่น 5 7" : "เลขหรือลิงก์กระทู้ คั่นด้วยเว้นวรรคหรือขึ้นบรรทัดใหม่";
         _stop.Enabled = !idle;
+        ShowChecked();
         _open.Enabled = File.Exists(IndexPath);
     }
 
-    private void ShowTopics()
+    private string[] CheckedIds() =>
+        _topics.Items.Cast<ListViewItem>().Where(i => i.Checked).Select(i => i.Text).ToArray();
+
+    private void ShowChecked()
     {
+        var count = CheckedIds().Length;
+        _update.Text = $"โหลดใหม่ที่เลือก ({count})";
+        _update.Enabled = _running is null && count > 0;
+        _check.Text = count > 0 ? $"ตรวจโพสต์ใหม่ที่เลือก ({count})" : "ตรวจโพสต์ใหม่ทั้งหมด";
+        _check.Enabled = _running is null && _topics.Items.Count > 0;
+        _checkAll.Checked = count > 0 && count == _topics.Items.Count;
+        _checkAll.Enabled = _topics.Items.Count > 0;
+    }
+
+    private void ShowTopics(bool keepChecked = false)
+    {
+        HashSet<string> ticked = keepChecked ? [.. CheckedIds()] : [];
         List<SavedTopic> saved = [];
         try { saved = Library.Topics(_out.Text.Trim()); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { } // folder still being typed
+        _filling = true;
         _topics.BeginUpdate();
         _topics.Items.Clear();
         _topics.Items.AddRange(saved.Select(t => new ListViewItem(
-            [t.Id.ToString(), t.Title, t.Pages.ToString(), t.Saved.ToString("g")]) { Tag = t, ToolTipText = t.Title }).ToArray());
+            [t.Id.ToString(), t.Title, t.Pages.ToString(), t.Saved.ToString("g"), NewPostsText(t)]) { Tag = t, ToolTipText = t.Title, Checked = ticked.Contains(t.Id.ToString()) }).ToArray());
         _topics.EndUpdate();
+        _filling = false;
+        ShowChecked();
         _topicsTab.Text = $"กระทู้ที่โหลดแล้ว ({saved.Count})";
         FitColumns();
     }
@@ -198,7 +282,7 @@ public sealed class MainForm : Form
     /// <summary>The title takes whatever width the other columns leave.</summary>
     private void FitColumns()
     {
-        var others = _topics.Columns[0].Width + _topics.Columns[2].Width + _topics.Columns[3].Width;
+        var others = _topics.Columns.Cast<ColumnHeader>().Where(c => c.Index != 1).Sum(c => c.Width);
         _topics.Columns[1].Width = Math.Max(LogicalToDeviceUnits(120), _topics.ClientSize.Width - others);
     }
 
@@ -288,6 +372,23 @@ public sealed class MainForm : Form
         return box;
     }
 
+    /// <summary>Shows CHANGELOG.md, which uses only headings, "- " items and `code`.</summary>
+    private RichTextBox ChangeLog()
+    {
+        // Its own font: inheriting one later would reset the headings.
+        var box = new RichTextBox { Name = "changes", Font = Font, Dock = DockStyle.Fill, ReadOnly = true, BorderStyle = BorderStyle.None, BackColor = SystemColors.Window };
+        using var reader = new StreamReader(typeof(MainForm).Assembly.GetManifestResourceStream("CHANGELOG.md")!);
+        var heading = new Font(Font.FontFamily, 13, FontStyle.Bold);
+        while (reader.ReadLine() is { } line)
+        {
+            if (line.StartsWith("# ")) continue; // the tab already says it
+            box.SelectionFont = line.StartsWith("## ") ? heading : Font;
+            box.AppendText((line.StartsWith("## ") ? line[3..] : line.StartsWith("- ") ? "•  " + line[2..] : line).Replace("`", "") + "\n");
+        }
+        box.Select(0, 0);
+        return box;
+    }
+
     private void BuildLayout()
     {
         var folder = new TableLayoutPanel { ColumnCount = 2, AutoSize = true, Dock = DockStyle.Fill, Margin = Padding.Empty };
@@ -296,11 +397,15 @@ public sealed class MainForm : Form
         folder.Controls.Add(_out);
         folder.Controls.Add(_browse);
 
-        foreach (var (text, width) in new[] { ("เลข", 80), ("ชื่อกระทู้", 300), ("หน้า", 60), ("โหลดเมื่อ", 150) })
+        foreach (var (text, width) in new[] { ("เลข", 100), ("ชื่อกระทู้", 300), ("หน้า", 60), ("โหลดเมื่อ", 150), ("โพสต์ใหม่", 90) })
             _topics.Columns.Add(text, LogicalToDeviceUnits(width));
-        _topicsTab.Controls.Add(_topics);
-        _logTab.Controls.Add(_log);
-        _tabs.TabPages.AddRange([_topicsTab, _logTab]);
+        var saved = new TableLayoutPanel { ColumnCount = 1, Dock = DockStyle.Fill, Padding = new Padding(6) };
+        saved.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        saved.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        saved.Controls.Add(Row(_checkAll, _check, _update));
+        saved.Controls.Add(_topics);
+        _topicsTab.UseVisualStyleBackColor = true;
+        _topicsTab.Controls.Add(saved);
 
         var root = new TableLayoutPanel { ColumnCount = 1, Dock = DockStyle.Fill, Padding = new Padding(10) };
         Control[] parts =
@@ -317,13 +422,16 @@ public sealed class MainForm : Form
             Row(_start, _stop, _open),
             _bar,
             _status,
-            _tabs,
+            _log,
         ];
         foreach (var part in parts)
         {
-            root.RowStyles.Add(part == _tabs ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(part == _log ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
             root.Controls.Add(part);
         }
-        Controls.Add(root);
+        _downloadTab.Controls.Add(root);
+        _changesTab.Controls.Add(ChangeLog());
+        _tabs.TabPages.AddRange([_downloadTab, _topicsTab, _changesTab]);
+        Controls.Add(_tabs);
     }
 }

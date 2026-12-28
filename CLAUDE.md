@@ -6,10 +6,11 @@ offline-browsable HTML. The user speaks Thai; reply in Thai.
 ## Commands
 
     dotnet build
-    dotnet run                                         # interactive prompt: /login, /topic 123, /board 5, /exit
+    dotnet run                                         # interactive prompt: /login, /topic 123, /board 5, /check, /exit
     dotnet run -- login  <forum-url> --user <name>     # prompts for the password, saves the session
     dotnet run -- board  <forum-url> 5 7 --max-topics 3
     dotnet run -- topic  <forum-url> 123               # number or topic link; --refresh re-downloads
+    dotnet run -- check  <forum-url> [123]             # new posts in saved topics? changes no files
     dotnet run -- logout <forum-url>
     dotnet run --project ui                            # window (Windows only); `dotnet build ui` builds both
     # release: run for ui/SmfClaw.Ui.csproj, then SmfClaw.csproj; needs the .NET 10 Desktop Runtime to run
@@ -32,6 +33,9 @@ offline-browsable HTML. The user speaks Thai; reply in Thai.
 - `SessionStore.cs`: saved login cookie per forum, under %APPDATA%/SmfClaw, plus
   `last-forum.txt` (address and user name, never the password). `SMFCLAW_DATA` overrides the folder; tests use it
 - `Library.cs`: lists the topics saved in an output folder, from its `index.html`
+- `Checker.cs`: `check`; compares the live page holding the newest saved post with `_cache`
+- `CHANGELOG.md`: in Thai, for users; embedded in the window and shown on its "มีอะไรใหม่" tab. Add a line under
+  "ยังไม่ออกรุ่น" with every new feature or visible fix; rename that heading to the version on release
 - `Html.cs`: small tag scanner
 - `Exporter.cs`: `ForumPage` (reads SMF markup) and `Exporter` (crawl, assets, link rewriting)
 
@@ -52,6 +56,10 @@ offline-browsable HTML. The user speaks Thai; reply in Thai.
   because posts can contain links to other pages of the same topic.
 - `_cache` holds raw pages so that a stopped run can resume. `_cache/forum.txt` stops two
   forums from sharing one output folder. `--refresh` (topic only) skips the cache; a failed page keeps its old copy.
+- A refresh never loses posts edited or deleted on the forum: a page is copied to `_cache/old_topic_*` before being
+  overwritten, and kept whole while it holds a post version found nowhere else. Posts link to their versions.
+  Versions compare text, links and pictures, without quote headers (relative dates). Only the first element with a
+  post's number counts: the real site inserts blocks after posts 10 and 20 that repeat it.
 - Pictures in posts are downloaded only with `--include-images`; otherwise pages link to the originals, or to
   copies saved by an earlier run. Theme images from stylesheets are always downloaded: a saved stylesheet is
   not rewritten later, so skipping them would be permanent.
