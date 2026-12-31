@@ -3,6 +3,7 @@ obj/
 .vs/
 forum_static/
 _cache/
+smfclaw.db*
 cookie*.txt
 *.cookie
 __pycache__/

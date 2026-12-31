@@ -44,6 +44,8 @@ public sealed class MainForm : Form
     /// <summary>Results of the last check. They stop applying once the topic is saved again.</summary>
     private readonly Dictionary<int, (int? Count, DateTime Saved)> _newPosts = [];
     private bool _filling, _doubleClick;
+    private string _shownFolder = "";
+    private int _listing; // number of the latest ShowTopicsAsync call
     private readonly TabControl _tabs = new() { Name = "tabs", Dock = DockStyle.Fill };
     private readonly TabPage _downloadTab = new("ดาวน์โหลด") { UseVisualStyleBackColor = true }, _topicsTab = new(),
         _changesTab = new("มีอะไรใหม่") { UseVisualStyleBackColor = true, Padding = new Padding(10) };
@@ -64,7 +66,7 @@ public sealed class MainForm : Form
         BuildLayout();
         LoadSettings();
 
-        _out.TextChanged += (_, _) => { UpdateButtons(); ShowTopics(); };
+        _out.TextChanged += async (_, _) => { UpdateButtons(); await ShowTopicsAsync(); };
         _topics.ItemActivate += (_, _) => Open(((SavedTopic)_topics.SelectedItems[0].Tag!).Path);
         _topics.Resize += (_, _) => FitColumns();
         // Double-clicking a row opens it; Windows would also flip its checkbox.
@@ -105,7 +107,7 @@ public sealed class MainForm : Form
             _status.Text = $"{(int)(fraction * 100)}%  {text}";
         });
         UpdateButtons();
-        ShowTopics();
+        _ = ShowTopicsAsync();
     }
 
     private string IndexPath => Path.Combine(_out.Text.Trim(), "index.html");
@@ -250,8 +252,8 @@ public sealed class MainForm : Form
         _bar.Value = code == 0 ? _bar.Maximum : 0;
         _status.Text = code switch { 0 => "เสร็จแล้ว", 130 => "หยุดแล้ว สั่งอีกครั้งเพื่อทำต่อ", _ => "ไม่สำเร็จ ดูรายละเอียดด้านล่าง" };
         if (code is not (0 or 130)) _tabs.SelectedTab = _downloadTab; // the log is there
-        ShowTopics(keepChecked: code != 0);
-        UpdateButtons();
+        await ShowTopicsAsync(keepChecked: code != 0);
+        if (!IsDisposed) UpdateButtons();
         return code;
     }
 
@@ -292,12 +294,25 @@ public sealed class MainForm : Form
         _checkAll.Enabled = _topics.Items.Count > 0;
     }
 
-    private void ShowTopics(bool keepChecked = false)
+    /// <summary>Lists the folder's topics, in the background because adding an older folder to the database can take a while.</summary>
+    private async Task ShowTopicsAsync(bool keepChecked = false)
     {
-        HashSet<string> ticked = keepChecked ? [.. CheckedIds()] : [];
-        List<SavedTopic> saved = [];
-        try { saved = Library.Topics(_out.Text.Trim()); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { } // folder still being typed
+        var folder = _out.Text.Trim();
+        var number = ++_listing;
+        if (folder != _shownFolder) Fill([], []); // or the buttons would act on the other folder's topics
+        _shownFolder = folder;
+        var saved = await Task.Run(() =>
+        {
+            try { return Library.Topics(folder); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return []; } // folder still being typed
+        });
+        if (IsDisposed || number != _listing) return;
+        Fill(saved, keepChecked ? [.. CheckedIds()] : []);
+        _open.Enabled = File.Exists(IndexPath);
+    }
+
+    private void Fill(List<SavedTopic> saved, HashSet<string> ticked)
+    {
         _filling = true;
         _topics.BeginUpdate();
         _topics.Items.Clear();

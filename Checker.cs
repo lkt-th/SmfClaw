@@ -2,7 +2,7 @@ namespace SmfClaw;
 
 /// <summary>
 /// Looks for posts newer than the saved copy of each topic. Loads one or two pages per topic
-/// and changes nothing in the output folder.
+/// and changes no saved pages.
 /// </summary>
 public sealed class Checker(Options options, ForumClient client)
 {

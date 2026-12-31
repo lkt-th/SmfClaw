@@ -166,6 +166,7 @@ public sealed class Exporter
 
     private async Task<int> ExportAsync(CancellationToken ct)
     {
+        Library.Prepare(_options.Out);
         var topics = _options.Topics.Distinct().ToList();
         var seen = topics.ToHashSet();
         foreach (var board in _options.Boards)
@@ -202,6 +203,7 @@ public sealed class Exporter
             await KeepVersionsAsync(topics[i], live, complete, ct);
         }
 
+        Library.SetOrigins(_options.Out, _pages.Keys.Where(k => k is { Kind: "topic", Offset: 0 }).Select(k => k.Id), withBoard: _options.Boards.Count > 0);
         Console.WriteLine($"Building {_pages.Count} static pages (downloading {(_options.Images ? "images and " : "")}theme files)");
         var start = _client.BytesReceived;
         Progress.Start(start);
@@ -230,8 +232,7 @@ public sealed class Exporter
         // Rewriting one stylesheet can add another to the queue.
         while (_styles.TryDequeue(out var style)) await style;
         Progress.Clear();
-        Library.WriteIndex(_options.Out, _pages.Where(p => p.Key.Offset == 0).ToDictionary(p => p.Key.FileName, p => p.Value),
-            new HashSet<int>());
+        Library.Update(_options.Out, _pages.Where(p => p.Key.Offset == 0).ToDictionary(p => p.Key.FileName, p => p.Value));
 
         var log = Path.Combine(_options.Out, "failed.txt");
         File.Delete(log);
@@ -592,6 +593,8 @@ public sealed class Exporter
             fragment = "";
         }
         else key = new PageKey(kind, id, position == "" ? 0 : int.Parse(position));
-        return _pages.ContainsKey(key) ? key.FileName + fragment : null;
+        // Topics saved by earlier runs count too, or a board's page would stop leading to them.
+        return _pages.ContainsKey(key) || key is { Kind: "topic", Offset: 0 } && File.Exists(Path.Combine(_options.Out, key.FileName))
+            ? key.FileName + fragment : null;
     }
 }

@@ -1,4 +1,4 @@
-import time, os, re, subprocess, tempfile, threading, shutil
+import time, os, re, sqlite3, subprocess, tempfile, threading, shutil
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 DLL = os.environ["SMF_DLL"]
@@ -54,7 +54,7 @@ t = (out/"topic_2_0.html").read_text(encoding="utf-8")
 assert "สวัสดี “1”" in t and "charset=\"utf-8\"" in t and "TIS-620" not in t
 assert 'href="topic_2_30.html#msg240"' in t and "topic=9999.0" in t
 for f in out.glob("*.html"):
-    x = f.read_text(encoding="utf-8"); assert "deadbeef" not in x and "PHPSESSID" not in x and "<script" not in x
+    x = f.read_text(encoding="utf-8"); assert "deadbeef" not in x and "PHPSESSID" not in x and ("<script" not in x or f.name == "index.html")
 css = "".join(f.read_text() for f in (out/"assets").glob("*.css")); assert re.search(r'url\("\w+\.png"\)', css) and len(re.findall(r'@import "\w+\.css"', css)) == 2, css
 assert 'topic_2_90.html"' in (out/"board_1_0.html").read_text(encoding="utf-8")
 
@@ -69,7 +69,7 @@ assert topic(B + "?topic=3.msg301#msg301").returncode == 0
 index = (one/"index.html").read_text(encoding="utf-8")
 assert index.count("<li>") == 2 and "กระทู้ 2" in index and "กระทู้ 3" in index
 assert index.index("กระทู้ 3") < index.index("กระทู้ 2") and "<span>7 หน้า</span>" in index and "<h1>127.0.0.1</h1>" in index
-(one/"index.html").write_text('<ul><li><a href="topic_2_0.html">กระทู้ 2</a></li>\n<li><a href="topic_3_0.html">a &amp; b</a></li></ul>', encoding="utf-8")  # as 1.2.0 wrote it
+(one/"smfclaw.db").unlink(); (one/"index.html").write_text('<ul><li><a href="topic_2_0.html">กระทู้ 2</a></li>\n<li><a href="topic_3_0.html">a &amp; b</a></li></ul>', encoding="utf-8")  # as 1.2.0 wrote it
 assert topic("2").returncode == 0; index = (one/"index.html").read_text(encoding="utf-8")
 assert index.count("<li>") == 2 and ">a &amp; b</a>" in index and "<h2>กระทู้" in index, index
 assert topic("7").returncode == 1 and (one/"index.html").read_text(encoding="utf-8").count("<li>") == 2
@@ -136,4 +136,48 @@ gone.add((2, 3)); r = refresh(); assert "kept 3 earlier post versions; 1 posts" 
 hits.clear(); r = topic("2", "--out", str(keep)); assert not hits and "kept 3 earlier" in r.stdout and len(olds()) == 3, r
 gone.clear(); edits.clear()
 r = topic("2", base=B.replace("/forum/", "/other/")); assert r.returncode == 1 and "already holds" in r.stderr
+# the database lists the folder; files from before it are added, and it is made again when lost or damaged
+def rows(d):
+    db = sqlite3.connect(d/"smfclaw.db"); r = db.execute("SELECT kind, id, title, pages FROM items ORDER BY kind, id").fetchall(); db.close(); return r
+assert len(rows(out)) == 45 and rows(out)[:2] == [("board", 1, "บอร์ด", 3), ("topic", 1, "กระทู้ 1", 1)] and ("topic", 2, "กระทู้ 2", 7) in rows(out), rows(out)
+# topics that came with a board are listed on its page only, unless they were downloaded by themselves first
+listed = lambda d: re.findall(r'<li><a href="(\w+)_0\.html"', (d/"index.html").read_text(encoding="utf-8"))
+hidden = lambda d: (d/"index.html").read_text(encoding="utf-8").count("<li hidden>")  # shown by a search only
+assert listed(out) == ["board_1"] and hidden(out) == 44; topic("2", "--refresh", "--out", str(out)); assert listed(out) == ["board_1"], listed(out)
+(out/"smfclaw.db").unlink(); check("--delay", "0", to=out); assert listed(out) == ["board_1"] and len(rows(out)) == 45, listed(out)  # from before the database
+mix = Path(tempfile.mkdtemp()); topic("30", "3", "--out", str(mix)); subprocess.run([*cmd[:-1], str(mix), "--max-topics", "4"], capture_output=True)
+assert sorted(listed(mix)) == ["board_1", "topic_3", "topic_30"] and len(rows(mix)) == 6, (listed(mix), rows(mix))
+subprocess.run([*cmd[:-1], str(mix), "--max-topics", "2"], capture_output=True)  # a smaller run still leads to the topics of the earlier one
+assert len(listed(mix)) == 3 and 'href="topic_4_0.html"' in (mix/"board_1_0.html").read_text(encoding="utf-8"), listed(mix)
+(mix/"smfclaw.db").unlink(); check(to=mix); assert sorted(listed(mix)) == ["board_1", "topic_3", "topic_30"], listed(mix)  # the index still tells
+(mix/"board_1_0.html").unlink(); check(to=mix); assert len(listed(mix)) == 5 and hidden(mix) == 0, listed(mix)  # nothing else leads to them now
+# a folder from 1.3.0, which has no database and whose index does not tell where topics came from
+def old_folder():
+    d = Path(tempfile.mkdtemp()); subprocess.run([*cmd[:-1], str(d), "--max-topics", "3"], capture_output=True); (d/"smfclaw.db").unlink()
+    page = (d/"board_1_0.html").read_text(encoding="utf-8"); topic("15", "--out", str(d)); (d/"smfclaw.db").unlink()
+    assert "topic_15_0" not in page; (d/"index.html").write_text("".join(f'<li><a href="{n}_0.html">x</a>' for n in ("board_1", "topic_1", "topic_2", "topic_3", "topic_15")), encoding="utf-8"); return d
+d = old_folder(); check(to=d); assert sorted(listed(d)) == ["board_1", "topic_15"], listed(d)  # the board's page links to 15 on the forum
+d = old_folder(); topic("2", "--refresh", "--out", str(d)); assert sorted(listed(d)) == ["board_1", "topic_15"], listed(d)  # imported before the download
+# a run that stops while building has recorded how its topics were asked for
+def stopped(d, *a):
+    (d/"index.html").unlink(missing_ok=True); (d/"index.html").mkdir()  # the last step fails
+    r = subprocess.run(["dotnet", DLL, *a, "--delay", "0", "--out", str(d)], capture_output=True, text=True, encoding="utf-8"); (d/"index.html").rmdir(); assert r.returncode == 1, r
+d = Path(tempfile.mkdtemp()); stopped(d, "topic", B, "15"); subprocess.run([*cmd[:-1], str(d)], capture_output=True); assert sorted(listed(d)) == ["board_1", "topic_15"], listed(d)
+d = Path(tempfile.mkdtemp()); stopped(d, "board", B, "1", "--max-topics", "3"); check(to=d); assert listed(d) == ["board_1"], listed(d)
+# another program holding the database: what it saved meanwhile is not lost from the index
+d = Path(tempfile.mkdtemp()); topic("3", "4", "--out", str(d)); (d/"topic_4_0.html").unlink()
+db = sqlite3.connect(d/"smfclaw.db", isolation_level=None); db.execute("BEGIN IMMEDIATE")
+p = subprocess.Popen(["dotnet", DLL, "check", B, "--delay", "0", "--out", str(d)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); time.sleep(2); assert p.poll() is None
+shutil.copy(d/"topic_3_0.html", d/"topic_99_0.html"); db.execute("COMMIT"); db.close(); p.wait(30); assert sorted(listed(d)) == ["topic_3", "topic_99"], listed(d)
+# a database that cannot be used: saved topics are still listed, and a download says so before it starts
+(d/"smfclaw.db").unlink(); (d/"smfclaw.db").mkdir(); r = check(to=d); assert "Checking 2 topics" in r.stdout, r
+hits.clear(); r = topic("5", "--out", str(d)); assert r.returncode == 1 and "smfclaw.db" in r.stderr and not hits, (r, hits)
+lib = Path(tempfile.mkdtemp()); topic("2", "3", "4", "--out", str(lib)); full = rows(lib); assert len(full) == 3, full
+(lib/"smfclaw.db").unlink(); (lib/"index.html").write_text('<ul><li><a href="topic_2_0.html">a &amp; b</a></li></ul>', encoding="utf-8")  # 3 and 4 are not listed
+assert check("2", to=lib).returncode == 0 and not (lib/"smfclaw.db").exists()
+check(to=lib); assert rows(lib) == [("topic", 2, "a & b", full[0][3]), *full[1:]], rows(lib)
+index = (lib/"index.html").read_text(encoding="utf-8"); assert index.count("<li>") == 3 and ">a &amp; b</a>" in index and 'type="search"' in index
+(lib/"topic_4_0.html").unlink(); check(to=lib); assert len(rows(lib)) == 2 and "topic_4_0" not in (lib/"index.html").read_text(encoding="utf-8")
+(lib/"smfclaw.db").write_text("damaged " * 200); r = check(to=lib); assert r.returncode == 0 and rows(lib) == [("topic", 2, "a & b", full[0][3]), full[1]], r
+empty = Path(tempfile.mkdtemp()); (empty/"index.html").write_text("mine"); check(to=empty); assert [f.name for f in empty.iterdir()] == ["index.html"] and (empty/"index.html").read_text() == "mine"
 print("export: OK")

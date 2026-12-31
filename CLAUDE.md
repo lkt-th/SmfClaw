@@ -10,7 +10,7 @@ offline-browsable HTML. The user speaks Thai; reply in Thai.
     dotnet run -- login  <forum-url> --user <name>     # prompts for the password, saves the session
     dotnet run -- board  <forum-url> 5 7 --max-topics 3
     dotnet run -- topic  <forum-url> 123               # number or topic link; --refresh re-downloads
-    dotnet run -- check  <forum-url> [123]             # new posts in saved topics? changes no files
+    dotnet run -- check  <forum-url> [123]             # new posts in saved topics? changes no pages
     dotnet run -- logout <forum-url>
     dotnet run --project ui                            # window (Windows only); `dotnet build ui` builds both
     # release: run for ui/SmfClaw.Ui.csproj, then SmfClaw.csproj; needs the .NET 10 Desktop Runtime to run
@@ -32,8 +32,15 @@ offline-browsable HTML. The user speaks Thai; reply in Thai.
 - `ForumClient.cs`: HTTP, throttling, retries, cookies, login form, text decoding
 - `SessionStore.cs`: saved login cookie per forum, under %APPDATA%/SmfClaw, plus
   `last-forum.txt` (address and user name, never the password). `SMFCLAW_DATA` overrides the folder; tests use it
-- `Library.cs`: lists the topics saved in an output folder, from its `index.html`, and deletes them. Writes that
-  index for downloads and deletions alike; `IndexItem` must keep reading the ones older versions wrote.
+- `Database.cs`: minimal SQLite wrapper; calls the system's own library (`winsqlite3.dll` on Windows, `libsqlite3`
+  elsewhere), so there is still no NuGet package
+- `Library.cs`: lists the topics saved in an output folder and deletes them. `smfclaw.db` there holds the list, and
+  `index.html` is written from it. Every read syncs both with the files: unlisted pages are added (title from the old
+  `index.html`, else the page), rows without files go, a damaged database is rebuilt,
+  and a folder that cannot be written to is only read. The window syncs in the background. `IndexItem` must keep reading
+  the indexes older versions wrote. Search and paging are a script in `index.html` over a full list of
+  links, because a page opened from disk cannot read the database. The index hides topics first downloaded with
+  a board (table `origins`, written before the pages are) while a saved board page links to them, until a search finds them; the window's list has them all
   The window sends the files to the Recycle Bin, as posts gone from the forum cannot be downloaded again
 - `Checker.cs`: `check`; compares the live page holding the newest saved post with `_cache`
 - `CHANGELOG.md`: in Thai, for users; embedded in the window and shown on its "มีอะไรใหม่" tab. Add a line under
@@ -77,4 +84,4 @@ offline-browsable HTML. The user speaks Thai; reply in Thai.
 
 ## Never commit or print
 
-Passwords, cookies, `cookie.txt`, `_cache/`, or exported pages from members-only boards.
+Passwords, cookies, `cookie.txt`, `_cache/`, `smfclaw.db`, or exported pages from members-only boards.
