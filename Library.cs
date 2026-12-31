@@ -8,8 +8,8 @@ public sealed record SavedTopic(int Id, string Title, int Pages, DateTime Saved,
 /// <summary>Reads back, and deletes from, what is in an output folder.</summary>
 public static class Library
 {
-    /// <summary>One line of index.html, as Exporter writes it.</summary>
-    public static readonly Regex IndexItem = new(@"<li><a href=""((?:board|topic)_(\d+)_0\.html)"">(.*?)</a></li>",
+    /// <summary>The link of one line of index.html; also matches the plain list that versions up to 1.2.0 wrote.</summary>
+    public static readonly Regex IndexItem = new(@"<li><a href=""((?:board|topic)_(\d+)_0\.html)"">(.*?)</a>",
         RegexOptions.Compiled | RegexOptions.Singleline);
 
     /// <summary>Topics listed in the folder's index, most recently saved first.</summary>
@@ -77,19 +77,101 @@ public static class Library
             remove(file);
             count++;
         }
-        var index = Path.Combine(folder, "index.html");
-        if (File.Exists(index))
-            Write(index, Regex.Replace(IndexItem.Replace(File.ReadAllText(index), m =>
-                m.Groups[1].Value.StartsWith("topic_") && topics.Contains(int.Parse(m.Groups[2].Value)) ? "" : m.Value), @"\n{2,}", "\n"));
+        WriteIndex(folder, new Dictionary<string, string>(), topics);
         return count;
 
         List<string> Find(string where) => !Directory.Exists(where) ? [] : topics.SelectMany(id =>
             Directory.GetFiles(where, $"topic_{id}_*.html").Concat(Directory.GetFiles(where, $"old_topic_{id}_*.html"))).ToList();
+    }
 
-        static void Write(string path, string text)
-        {
-            File.WriteAllText(path + ".tmp", text);
-            File.Move(path + ".tmp", path, overwrite: true);
+    /// <summary>
+    /// Writes index.html: what it listed before, plus the added first pages (file name and title), without the
+    /// removed topics. Most recently saved first.
+    /// </summary>
+    public static void WriteIndex(string folder, IReadOnlyDictionary<string, string> added, IReadOnlySet<int> removed)
+    {
+        var path = Path.Combine(folder, "index.html");
+        var titles = new Dictionary<string, string>();
+        if (File.Exists(path))
+            foreach (Match m in IndexItem.Matches(File.ReadAllText(path)))
+                if (!(m.Groups[1].Value.StartsWith("topic_") && removed.Contains(int.Parse(m.Groups[2].Value))))
+                    titles[m.Groups[1].Value] = WebUtility.HtmlDecode(m.Groups[3].Value);
+        foreach (var (file, title) in added) titles[file] = title;
+
+        var pages = Directory.EnumerateFiles(folder, "*_*.html").GroupBy(f => Stem(Path.GetFileName(f))).ToDictionary(g => g.Key, g => g.Count());
+        var items = titles.Select(t => (File: t.Key, Title: t.Value, Pages: pages.GetValueOrDefault(Stem(t.Key)),
+            Saved: File.GetLastWriteTime(Path.Combine(folder, t.Key)))).OrderByDescending(t => t.Saved).ToList();
+        var boards = items.Where(t => t.File.StartsWith("board_")).ToList();
+        var topics = items.Except(boards).ToList();
+        var owner = Path.Combine(folder, "_cache", "forum.txt");
+        var host = WebUtility.HtmlEncode(File.Exists(owner) && Uri.TryCreate(File.ReadAllText(owner), UriKind.Absolute, out var forum) ? forum.Host : "SmfClaw");
+        Write(path, $"""
+            <!DOCTYPE html>
+            <html lang="th">
+            <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <meta name="color-scheme" content="light dark">
+            <title>{host}</title>
+            <style>{IndexStyle}</style>
+            </head>
+            <body>
+            <h1>{host}</h1>
+            {Section("บอร์ด", boards)}{Section("กระทู้", topics)}{(items.Count == 0 ? "<p>ยังไม่มีกระทู้ที่เก็บไว้ ดาวน์โหลดกระทู้แล้วรายชื่อจะแสดงที่นี่</p>\n" : "")}</body>
+            </html>
+            """);
+
+        static string Stem(string file) => file[..file.LastIndexOf('_')];
+
+        static string Section(string name, List<(string File, string Title, int Pages, DateTime Saved)> items) => items.Count == 0 ? "" :
+            $"<h2>{name} <small>{items.Count:N0} รายการ</small></h2>\n<ul>\n{string.Join("\n", items.Select(Item))}\n</ul>\n";
+
+        // The bar before a title is a book's spine: the more pages, the thicker, up to about 100 pages.
+        static string Item((string File, string Title, int Pages, DateTime Saved) t) =>
+            $"<li><a href=\"{t.File}\">{WebUtility.HtmlEncode(t.Title)}</a>"
+            + $"<i style=\"width:{Math.Min(24, 3 + (int)(3 * Math.Log2(Math.Max(1, t.Pages))))}px\"></i>"
+            + $"<span>{t.Pages:N0} หน้า</span><time>{t.Saved.Day} {Months[t.Saved.Month - 1]} {t.Saved.Year}</time></li>";
+    }
+
+    // Spelled out, because the command line runs without Thai culture data.
+    private static readonly string[] Months = ["ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."];
+
+    private const string IndexStyle = """
+
+        :root { color-scheme: light dark; --paper: #eef4f4; --ink: #12302f; --quiet: #4a6665; --line: #cbdcdb; --spine: #0d7f7c; --lift: #fff; }
+        @media (prefers-color-scheme: dark) {
+          :root { --paper: #122322; --ink: #dfeceb; --quiet: #9db7b5; --line: #2b4442; --spine: #4fbdb6; --lift: #1b3231; }
         }
+        body { margin: 0 auto; max-width: 56rem; padding: clamp(1.5rem, 5vw, 4rem) clamp(1rem, 4vw, 2rem);
+          background: var(--paper); color: var(--ink); font: 1rem/1.6 "Leelawadee UI", "Noto Sans Thai", Thonburi, sans-serif; }
+        h1 { margin: 0; font-size: clamp(1.75rem, 6vw, 3rem); line-height: 1.2; overflow-wrap: anywhere; }
+        h2 { margin: 2.5rem 0 .5rem; font-size: 1.25rem; }
+        small { margin-left: .5rem; font-size: .875rem; font-weight: 400; color: var(--quiet); }
+        ul { margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--line); }
+        li { position: relative; display: grid; grid-template-columns: 24px 1fr 5.5rem 7rem; column-gap: 1rem; align-items: center;
+          padding: .7rem .5rem; border-bottom: 1px solid var(--line); }
+        li:hover { background: var(--lift); }
+        li > * { grid-row: 1; }
+        i { grid-column: 1; height: 1.75rem; border-radius: 2px; background: var(--spine); }
+        a { grid-column: 2; min-width: 0; overflow-wrap: anywhere; color: inherit; font-weight: 600; text-decoration: none; }
+        a::after { content: ""; position: absolute; inset: 0; }
+        a:hover { text-decoration: underline; text-underline-offset: .25em; }
+        a:visited { color: var(--quiet); }
+        a:focus-visible { outline: none; }
+        a:focus-visible::after { outline: 2px solid var(--spine); outline-offset: -2px; }
+        span, time { font-size: .875rem; color: var(--quiet); text-align: right; font-variant-numeric: tabular-nums; }
+        @media (max-width: 36rem) {
+          li { grid-template-columns: 24px auto 1fr; }
+          a { grid-column: 2 / -1; }
+          i { grid-row: 1 / 3; height: 100%; }
+          span, time { grid-row: 2; text-align: left; }
+        }
+
+        """;
+
+    private static void Write(string path, string text)
+    {
+        File.WriteAllText(path + ".tmp", text);
+        File.Move(path + ".tmp", path, overwrite: true);
     }
 }

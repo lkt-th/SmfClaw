@@ -32,7 +32,8 @@ offline-browsable HTML. The user speaks Thai; reply in Thai.
 - `ForumClient.cs`: HTTP, throttling, retries, cookies, login form, text decoding
 - `SessionStore.cs`: saved login cookie per forum, under %APPDATA%/SmfClaw, plus
   `last-forum.txt` (address and user name, never the password). `SMFCLAW_DATA` overrides the folder; tests use it
-- `Library.cs`: lists the topics saved in an output folder, from its `index.html`, and deletes them.
+- `Library.cs`: lists the topics saved in an output folder, from its `index.html`, and deletes them. Writes that
+  index for downloads and deletions alike; `IndexItem` must keep reading the ones older versions wrote.
   The window sends the files to the Recycle Bin, as posts gone from the forum cannot be downloaded again
 - `Checker.cs`: `check`; compares the live page holding the newest saved post with `_cache`
 - `CHANGELOG.md`: in Thai, for users; embedded in the window and shown on its "มีอะไรใหม่" tab. Add a line under

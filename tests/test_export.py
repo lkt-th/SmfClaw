@@ -68,6 +68,10 @@ assert topic("2").returncode == 0 and len(list(one.glob("topic_*.html"))) == 7 a
 assert topic(B + "?topic=3.msg301#msg301").returncode == 0
 index = (one/"index.html").read_text(encoding="utf-8")
 assert index.count("<li>") == 2 and "กระทู้ 2" in index and "กระทู้ 3" in index
+assert index.index("กระทู้ 3") < index.index("กระทู้ 2") and "<span>7 หน้า</span>" in index and "<h1>127.0.0.1</h1>" in index
+(one/"index.html").write_text('<ul><li><a href="topic_2_0.html">กระทู้ 2</a></li>\n<li><a href="topic_3_0.html">a &amp; b</a></li></ul>', encoding="utf-8")  # as 1.2.0 wrote it
+assert topic("2").returncode == 0; index = (one/"index.html").read_text(encoding="utf-8")
+assert index.count("<li>") == 2 and ">a &amp; b</a>" in index and "<h2>กระทู้" in index, index
 assert topic("7").returncode == 1 and (one/"index.html").read_text(encoding="utf-8").count("<li>") == 2
 assert topic("http://other.example/index.php?topic=3.0").returncode == 2 and topic("abc").returncode == 2 and topic().returncode == 2
 hits.clear(); assert topic("2").returncode == 0 and not hits

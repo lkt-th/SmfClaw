@@ -230,7 +230,8 @@ public sealed class Exporter
         // Rewriting one stylesheet can add another to the queue.
         while (_styles.TryDequeue(out var style)) await style;
         Progress.Clear();
-        await WriteIndexAsync(ct);
+        Library.WriteIndex(_options.Out, _pages.Where(p => p.Key.Offset == 0).ToDictionary(p => p.Key.FileName, p => p.Value),
+            new HashSet<int>());
 
         var log = Path.Combine(_options.Out, "failed.txt");
         File.Delete(log);
@@ -592,19 +593,5 @@ public sealed class Exporter
         }
         else key = new PageKey(kind, id, position == "" ? 0 : int.Parse(position));
         return _pages.ContainsKey(key) ? key.FileName + fragment : null;
-    }
-
-    private Task WriteIndexAsync(CancellationToken ct)
-    {
-        var host = WebUtility.HtmlEncode(_options.BaseUrl.Host);
-        var items = _pages.Where(p => p.Key.Offset == 0)
-            .Select(p => $"<li><a href=\"{p.Key.FileName}\">{WebUtility.HtmlEncode(p.Value)}</a></li>").ToList();
-        // Keep what earlier runs saved in this folder.
-        var path = Path.Combine(_options.Out, "index.html");
-        if (File.Exists(path))
-            items.InsertRange(0, Library.IndexItem.Matches(File.ReadAllText(path))
-                .Where(m => _pages.Keys.All(k => k.FileName != m.Groups[1].Value)).Select(m => m.Value));
-        return WriteAsync(path,
-            $"<!DOCTYPE html><meta charset=\"utf-8\"><title>{host}</title><h1>{host}</h1><ul>{string.Join("\n", items)}</ul>", ct);
     }
 }
