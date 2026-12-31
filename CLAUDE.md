@@ -36,7 +36,8 @@ offline-browsable HTML. The user speaks Thai; reply in Thai.
   The window sends the files to the Recycle Bin, as posts gone from the forum cannot be downloaded again
 - `Checker.cs`: `check`; compares the live page holding the newest saved post with `_cache`
 - `CHANGELOG.md`: in Thai, for users; embedded in the window and shown on its "มีอะไรใหม่" tab. Add a line under
-  "ยังไม่ออกรุ่น" with every new feature or visible fix; rename that heading to the version on release
+  "ยังไม่ออกรุ่น" with every new feature or visible fix; on release, rename that heading to the version and set the same number in
+  `Directory.Build.props`, which puts it in both exe files
 - `Html.cs`: small tag scanner
 - `Exporter.cs`: `ForumPage` (reads SMF markup) and `Exporter` (crawl, assets, link rewriting)
 
