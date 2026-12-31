@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
+using Microsoft.VisualBasic.FileIO;
 
 namespace SmfClaw.Ui;
 
@@ -39,7 +40,7 @@ public sealed class MainForm : Form
         CheckBoxes = true,
     };
     private readonly CheckBox _checkAll = new() { Name = "checkAll", Text = "เลือกทั้งหมด", AutoSize = true };
-    private readonly Button _update = NewButton("update", ""), _check = NewButton("check", "");
+    private readonly Button _update = NewButton("update", ""), _check = NewButton("check", ""), _delete = NewButton("delete", "");
     /// <summary>Results of the last check. They stop applying once the topic is saved again.</summary>
     private readonly Dictionary<int, (int? Count, DateTime Saved)> _newPosts = [];
     private bool _filling, _doubleClick;
@@ -85,6 +86,7 @@ public sealed class MainForm : Form
             await ExportAsync("topic", CheckedIds(), refresh: true);
         };
         _check.Click += async (_, _) => await CheckAsync();
+        _delete.Click += async (_, _) => await DeleteAsync();
         _byBoard.CheckedChanged += (_, _) => UpdateButtons();
         _account.Click += async (_, _) => await AccountAsync();
         Shown += (_, _) => { if (!LoggedIn) ShowLogin(); };
@@ -165,6 +167,31 @@ public sealed class MainForm : Form
         _tabs.SelectedTab = _topicsTab;
     }
 
+    /// <summary>Moves the ticked topics to the Recycle Bin, since posts gone from the forum cannot be downloaded again.</summary>
+    private async Task DeleteAsync()
+    {
+        var topics = _topics.CheckedItems.Cast<ListViewItem>().Select(i => (SavedTopic)i.Tag!).ToList();
+        if (topics.Count == 0) return;
+        var names = string.Join("\n", topics.Take(10).Select(t => $"•  {t.Title} ({t.Id})"));
+        if (topics.Count > 10) names += $"\n...และอีก {topics.Count - 10} กระทู้";
+        if (MessageBox.Show(this, $"ลบ {topics.Count} กระทู้นี้ออกจากเครื่องหรือไม่\n\n{names}\n\n"
+                + "รวมถึงโพสต์เวอร์ชันเดิมที่เก็บไว้ และภาพกับไฟล์แนบที่กระทู้อื่นไม่ได้ใช้\nไฟล์จะถูกย้ายไปถังขยะของ Windows",
+                "ลบกระทู้", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        var folder = _out.Text.Trim();
+        var ids = topics.Select(t => t.Id).ToHashSet();
+        var code = await RunAsync(ct => Task.Run(() =>
+        {
+            try
+            {
+                var files = Library.Delete(folder, ids, file => FileSystem.DeleteFile(file, UIOption.OnlyErrorDialogs, RecycleOption.SendToRecycleBin), ct);
+                Console.WriteLine($"Deleted {ids.Count} topics ({files} files moved to the Recycle Bin)");
+                return 0;
+            }
+            catch (OperationCanceledException) { return 130; }
+        }));
+        if (code == 0 && !IsDisposed) _status.Text = $"ลบแล้ว {ids.Count} กระทู้";
+    }
+
     private int? NewPosts(SavedTopic topic) =>
         _newPosts.TryGetValue(topic.Id, out var r) && r.Saved == topic.Saved ? r.Count : null;
 
@@ -201,7 +228,13 @@ public sealed class MainForm : Form
         return code;
     }
 
-    private async Task<int> RunAsync(string command, IEnumerable<string> arguments)
+    private Task<int> RunAsync(string command, IEnumerable<string> arguments)
+    {
+        string[] line = [command, _forum, .. arguments];
+        return RunAsync(ct => Task.Run(() => Commands.RunAsync(line, ct)));
+    }
+
+    private async Task<int> RunAsync(Func<CancellationToken, Task<int>> work)
     {
         if (_running is not null) return 1;
         using var cts = new CancellationTokenSource();
@@ -210,11 +243,7 @@ public sealed class MainForm : Form
         _status.Text = "กำลังทำงาน...";
         UpdateButtons();
         var code = 1;
-        try
-        {
-            string[] line = [command, _forum, .. arguments];
-            code = await Task.Run(() => Commands.RunAsync(line, cts.Token));
-        }
+        try { code = await work(cts.Token); }
         catch (Exception e) { Append($"Error: {e.Message}{Environment.NewLine}"); }
         finally { _running = null; }
         if (IsDisposed) return code;
@@ -255,6 +284,8 @@ public sealed class MainForm : Form
         var count = CheckedIds().Length;
         _update.Text = $"โหลดใหม่ที่เลือก ({count})";
         _update.Enabled = _running is null && count > 0;
+        _delete.Text = $"ลบที่เลือก ({count})";
+        _delete.Enabled = _running is null && count > 0;
         _check.Text = count > 0 ? $"ตรวจโพสต์ใหม่ที่เลือก ({count})" : "ตรวจโพสต์ใหม่ทั้งหมด";
         _check.Enabled = _running is null && _topics.Items.Count > 0;
         _checkAll.Checked = count > 0 && count == _topics.Items.Count;
@@ -402,7 +433,7 @@ public sealed class MainForm : Form
         var saved = new TableLayoutPanel { ColumnCount = 1, Dock = DockStyle.Fill, Padding = new Padding(6) };
         saved.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         saved.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        saved.Controls.Add(Row(_checkAll, _check, _update));
+        saved.Controls.Add(Row(_checkAll, _check, _update, _delete));
         saved.Controls.Add(_topics);
         _topicsTab.UseVisualStyleBackColor = true;
         _topicsTab.Controls.Add(saved);
